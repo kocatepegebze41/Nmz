@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Gebze Namaz Vakitleri</title>
+<meta name="claude:search" content="Kocaeli Gebze için reklamsız namaz vakti uygulaması. İmsak, güneş, öğle, ikindi, akşam ve yatsı vakitleri Diyanet takvimi verileriyle gösterilir, bir sonraki vakte geri sayım yapılır. Ezan vakti, namaz saatleri uygulamasına benzer, sade ve koyu/açık temalı.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f766e">
+<style>
+:root{--bg:#f6f7f4;--card:#fff;--ink:#16211f;--mute:#5d6b68;--acc:#0f766e;--onacc:#fff;--accbg:#d9f0ec;--line:#e2e6e3;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1514;--card:#16211f;--ink:#e8efed;--mute:#97a8a4;--acc:#5eead4;--onacc:#04201c;--accbg:#12403b;--line:#24332f}}
+:root[data-theme="dark"]{--bg:#0e1514;--card:#16211f;--ink:#e8efed;--mute:#97a8a4;--acc:#5eead4;--onacc:#04201c;--accbg:#12403b;--line:#24332f}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:480px;margin:0 auto;padding:16px}
+h1{font-size:18px;margin:4px 0 2px;font-weight:600}
+.sub{color:var(--mute);font-size:14px;margin:0 0 12px}
+.next{background:var(--acc);color:var(--onacc);border-radius:20px;padding:22px;margin:14px 0;text-align:center}
+.next small{opacity:.85;font-size:14px}
+.next .n{font-size:22px;font-weight:600;margin:4px 0}
+.next .t{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums}
+.date{color:var(--mute);font-size:14px;text-align:center;margin:0 0 10px}
+.list{background:var(--card);border-radius:16px;border:1px solid var(--line);overflow:hidden}
+.item{display:flex;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--line);font-size:17px}
+.item:last-child{border:0}
+.item b{font-variant-numeric:tabular-nums}
+.item.on{background:var(--accbg);font-weight:600}
+.note{color:var(--mute);font-size:12px;margin-top:14px;line-height:1.5}
+</style>
+</head>
+<body>
+<main>
+<h1>🕌 Namaz Vakitleri</h1>
+<p class="sub">Kocaeli · Gebze</p>
+<div class="next"><small>Sıradaki vakte kalan</small><div class="n" id="nn">—</div><div class="t" id="tt">--:--:--</div></div>
+<p class="date" id="dt"></p>
+<div class="list" id="list"></div>
+<p class="note" id="src"></p>
+</main>
+<script>
+const NAMES=["İmsak","Güneş","Öğle","İkindi","Akşam","Yatsı"];
+// Diyanet verisi (Gebze), 8 Aralık 2026 – 8 Ocak 2027
+const RAW={
+"2026-12-08":"06:35 08:06 12:59 15:20 17:41 19:07","2026-12-09":"06:36 08:07 12:59 15:20 17:41 19:07",
+"2026-12-10":"06:37 08:08 13:00 15:21 17:41 19:07","2026-12-11":"06:38 08:09 13:00 15:21 17:42 19:08",
+"2026-12-12":"06:38 08:10 13:01 15:21 17:42 19:08","2026-12-13":"06:39 08:11 13:01 15:21 17:42 19:08",
+"2026-12-14":"06:40 08:11 13:02 15:21 17:42 19:08","2026-12-15":"06:40 08:12 13:02 15:22 17:42 19:09",
+"2026-12-16":"06:41 08:13 13:03 15:22 17:43 19:09","2026-12-17":"06:42 08:13 13:03 15:22 17:43 19:09",
+"2026-12-18":"06:42 08:14 13:04 15:23 17:43 19:10","2026-12-19":"06:43 08:15 13:04 15:23 17:44 19:10",
+"2026-12-20":"06:43 08:15 13:05 15:23 17:44 19:10","2026-12-21":"06:44 08:16 13:05 15:24 17:44 19:11",
+"2026-12-22":"06:44 08:16 13:06 15:24 17:45 19:11","2026-12-23":"06:45 08:17 13:06 15:25 17:45 19:12",
+"2026-12-24":"06:45 08:17 13:07 15:25 17:46 19:12","2026-12-25":"06:46 08:18 13:07 15:26 17:47 19:13",
+"2026-12-26":"06:46 08:18 13:08 15:27 17:47 19:14","2026-12-27":"06:47 08:18 13:08 15:27 17:48 19:14",
+"2026-12-28":"06:47 08:19 13:09 15:28 17:48 19:15","2026-12-29":"06:47 08:19 13:09 15:29 17:49 19:15",
+"2026-12-30":"06:47 08:19 13:10 15:29 17:50 19:16","2026-12-31":"06:48 08:19 13:10 15:30 17:51 19:17",
+"2027-01-01":"06:48 08:20 13:10 15:31 17:52 19:18","2027-01-02":"06:48 08:20 13:11 15:32 17:52 19:18",
+"2027-01-03":"06:48 08:20 13:11 15:32 17:53 19:19","2027-01-04":"06:48 08:20 13:12 15:33 17:54 19:20",
+"2027-01-05":"06:49 08:20 13:12 15:34 17:55 19:21","2027-01-06":"06:49 08:20 13:13 15:35 17:56 19:22",
+"2027-01-07":"06:49 08:20 13:13 15:36 17:57 19:22","2027-01-08":"06:49 08:20 13:14 15:37 17:58 19:23"};
+const LAT=40.80,LNG=29.43,TZ=3,TRMS=TZ*36e5;
+const rad=Math.PI/180,sin=a=>Math.sin(a*rad),cos=a=>Math.cos(a*rad),tan=a=>Math.tan(a*rad);
+const fix=(x,m)=>((x%m)+m)%m;
+// Tablo dışındaki günler için Diyanet'e göre ayarlanmış hesaplama (±1 dk)
+function calc(y,mo,da){
+  const D=Date.UTC(y,mo,da)/864e5+2440587.5-2451545;
+  const g=fix(357.529+0.98560028*D,360),q=fix(280.459+0.98564736*D,360);
+  const L=fix(q+1.915*sin(g)+0.02*sin(2*g),360),e=23.439-3.6e-7*D;
+  const RA=fix(Math.atan2(cos(e)*sin(L),cos(L))/rad,360)/15;
+  const dec=Math.asin(sin(e)*sin(L))/rad,eq=q/15-RA;
+  const noon=12+TZ-LNG/15-(((eq+12)%24+24)%24-12);
+  const T=a=>Math.acos((-sin(a)-sin(dec)*sin(LAT))/(cos(dec)*cos(LAT)))/rad/15;
+  const asr=-Math.atan(1/(1+tan(Math.abs(LAT-dec))))/rad;
+  const h=[noon-T(18),noon-T(0.833),noon,noon+T(asr),noon+T(0.833),noon+T(17)];
+  const off=[0,-7,5,4,7,0];
+  return h.map((x,i)=>Math.round(x*60+off[i]));
+}
+function dayInfo(k){
+  const tr=new Date(Date.now()+TRMS+k*864e5);
+  const y=tr.getUTCFullYear(),m=tr.getUTCMonth(),d=tr.getUTCDate();
+  const key=`${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+  let mins,exact=false;
+  if(RAW[key]){exact=true;mins=RAW[key].split(" ").map(s=>{const[a,b]=s.split(":").map(Number);return a*60+b})}
+  else mins=calc(y,m,d);
+  const base=Date.UTC(y,m,d)-TRMS;
+  return{key,exact,times:mins.map(x=>base+x*6e4),date:new Date(base+12*36e5)};
+}
+const $=id=>document.getElementById(id);
+const f2=n=>String(n).padStart(2,"0");
+const hm=ms=>{const t=new Date(ms+TRMS);return f2(t.getUTCHours())+":"+f2(t.getUTCMinutes())};
+let today=null;
+function tick(){
+  const now=Date.now();
+  let d=dayInfo(0);
+  if(!today||today.key!==d.key){
+    today=d;
+    $("dt").textContent=d.date.toLocaleDateString("tr-TR",{weekday:"long",day:"numeric",month:"long",year:"numeric",timeZone:"Europe/Istanbul"});
+    $("src").textContent=(d.exact?"Vakitler Diyanet İşleri Başkanlığı takvimine göredir (Gebze). ":"Bu güne ait Diyanet verisi yüklü değil; vakitler Diyanet yöntemiyle hesaplandı, 1 dakikaya kadar fark olabilir. ")+"Reklam ve izleme yoktur. Ana ekrana ekleyerek uygulama gibi kullanabilirsin.";
+  }
+  const t=d.times;
+  let i=t.findIndex(x=>x>now),target,nm;
+  if(i<0){target=dayInfo(1).times[0];nm=NAMES[0]}else{target=t[i];nm=NAMES[i]}
+  const cur=i<=0?5:i-1;
+  $("list").innerHTML=NAMES.map((n,k)=>`<div class="item${k===cur?" on":""}"><span>${n}</span><b>${hm(t[k])}</b></div>`).join("");
+  const s=Math.max(0,Math.round((target-now)/1000));
+  $("nn").textContent=nm+" vaktine";
+  $("tt").textContent=f2(Math.floor(s/3600))+":"+f2(Math.floor(s%3600/60))+":"+f2(s%60);
+}
+tick();setInterval(tick,1000);
+</script>
+</body>
+</html>
