@@ -6,25 +6,28 @@
     android:background="@drawable/widget_bg"
     android:gravity="center"
     android:orientation="vertical"
-    android:padding="8dp">
+    android:padding="3dp">
     <TextView
         android:id="@+id/wName"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:singleLine="true"
         android:text="Namaz"
         android:textColor="#FFFFFF"
-        android:textSize="14sp" />
+        android:textSize="11sp" />
     <Chronometer
         android:id="@+id/wTimer"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:singleLine="true"
         android:textColor="#FFFFFF"
-        android:textSize="30sp"
+        android:textSize="13sp"
         android:textStyle="bold" />
     <TextView
         android:id="@+id/wAt"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:singleLine="true"
         android:textColor="#CCFFFFFF"
-        android:textSize="13sp" />
+        android:textSize="10sp" />
 </LinearLayout>
