@@ -34,12 +34,12 @@ class CountdownWidget : AppWidgetProvider() {
             val now = System.currentTimeMillis()
             val (index, target) = PrayerTimes.next(now)
             val views = RemoteViews(context.packageName, R.layout.widget)
-            views.setTextViewText(R.id.wName, PrayerTimes.NAMES[index] + " vaktine")
+            views.setTextViewText(R.id.wName, PrayerTimes.NAMES[index])
             views.setChronometerCountDown(R.id.wTimer, true)
             views.setChronometer(R.id.wTimer, SystemClock.elapsedRealtime() + (target - now), null, true)
             val fmt = SimpleDateFormat("HH:mm", Locale.US)
             fmt.timeZone = TimeZone.getTimeZone("Europe/Istanbul")
-            views.setTextViewText(R.id.wAt, PrayerTimes.NAMES[index] + " " + fmt.format(target))
+            views.setTextViewText(R.id.wAt, fmt.format(target))
             val open = PendingIntent.getActivity(
                 context, 0, Intent(context, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
