@@ -82,47 +82,134 @@ jobs:
 
           import android.content.ContentUris
           import android.content.Context
+          import android.content.Intent
+          import android.media.MediaMetadataRetriever
           import android.net.Uri
           import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import java.text.Collator
+          import java.util.Locale
 
-          data class Track(val id: Long, val title: String, val artist: String, val durationMs: Long) {
-              val uri: Uri
-                  get() = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-          }
+          data class Track(val id: Long, val title: String, val artist: String, val durationMs: Long, val uri: Uri)
 
-          // Cihazdaki müzikleri (30 sn'den uzun sesler) listeler
+          class LoadResult(val tracks: List<Track>, val info: String)
+
+          // Cihazdaki müzikleri listeler: telefonun müzik veritabanı + elle eklenen dosyalar
           object Library {
-              fun load(ctx: Context): List<Track> {
+              private const val PREFS = "picked"
+              private const val KEY = "uris"
+
+              fun load(ctx: Context): LoadResult {
                   val out = ArrayList<Track>()
+                  var total = 0
+                  var error = ""
                   val projection = arrayOf(
                       MediaStore.Audio.Media._ID,
                       MediaStore.Audio.Media.TITLE,
                       MediaStore.Audio.Media.ARTIST,
                       MediaStore.Audio.Media.DURATION
                   )
-                  val selection = MediaStore.Audio.Media.DURATION + " >= 30000"
-                  val order = MediaStore.Audio.Media.TITLE + " COLLATE LOCALIZED ASC"
                   try {
                       ctx.contentResolver.query(
-                          MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, selection, null, order
+                          MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, null, null, null
                       )?.use { c ->
                           val iId = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                           val iTitle = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                           val iArtist = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                           val iDur = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                           while (c.moveToNext()) {
+                              total++
+                              val dur = c.getLong(iDur)
+                              if (dur in 1L..29999L) continue
+                              val id = c.getLong(iId)
                               val artist = c.getString(iArtist)
                               out.add(
                                   Track(
-                                      c.getLong(iId),
+                                      id,
                                       c.getString(iTitle) ?: "Adsız",
                                       if (artist.isNullOrEmpty() || artist == "<unknown>") "Bilinmeyen sanatçı" else artist,
-                                      c.getLong(iDur)
+                                      dur,
+                                      ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
                                   )
                               )
                           }
                       }
                   } catch (e: Exception) {
+                      error = e.javaClass.simpleName + ": " + (e.message ?: "")
+                  }
+                  val col = Collator.getInstance(Locale("tr", "TR"))
+                  out.sortWith(Comparator { a, b -> col.compare(a.title, b.title) })
+                  val all = ArrayList<Track>(out)
+                  all.addAll(loadPicked(ctx))
+                  val hint = "Üstteki \"＋ Dosya\" ile şarkıları kendin seçebilirsin."
+                  val info = when {
+                      all.isNotEmpty() -> ""
+                      error.isNotEmpty() -> "Müzik listesi okunamadı ($error). $hint"
+                      total == 0 -> "Telefonda taranmış ses dosyası yok. $hint"
+                      else -> "Telefonda $total ses dosyası var ama hepsi 30 sn'den kısa. $hint"
+                  }
+                  return LoadResult(all, info)
+              }
+
+              private fun pickedSet(ctx: Context): MutableSet<String> =
+                  HashSet(ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet(KEY, emptySet()) ?: emptySet())
+
+              // Elle seçilen dosyaları hatırlar
+              fun addPicked(ctx: Context, uris: List<Uri>) {
+                  val set = pickedSet(ctx)
+                  for (u in uris) {
+                      try {
+                          ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      } catch (e: Exception) {
+                      }
+                      set.add(u.toString())
+                  }
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putStringSet(KEY, set).apply()
+              }
+
+              private fun displayName(ctx: Context, u: Uri): String {
+                  try {
+                      ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                          if (c.moveToFirst()) {
+                              val n = c.getString(0)
+                              if (!n.isNullOrEmpty()) return n.substringBeforeLast('.')
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return "Adsız"
+              }
+
+              private fun loadPicked(ctx: Context): List<Track> {
+                  val out = ArrayList<Track>()
+                  for (s in pickedSet(ctx).sorted()) {
+                      val u = Uri.parse(s)
+                      var title: String? = null
+                      var artist: String? = null
+                      var dur = 0L
+                      val r = MediaMetadataRetriever()
+                      try {
+                          r.setDataSource(ctx, u)
+                          title = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                          artist = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                          dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                      } catch (e: Exception) {
+                          continue
+                      } finally {
+                          try {
+                              r.release()
+                          } catch (e: Exception) {
+                          }
+                      }
+                      out.add(
+                          Track(
+                              s.hashCode().toLong(),
+                              if (title.isNullOrBlank()) displayName(ctx, u) else title,
+                              if (artist.isNullOrBlank()) "Bilinmeyen sanatçı" else artist,
+                              dur,
+                              u
+                          )
+                      )
                   }
                   return out
               }
@@ -252,8 +339,13 @@ jobs:
                   title.text = "🎵 Yerel Müzik"
                   title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                   countText = label(13f, sub)
+                  val add = label(14f, acc)
+                  add.text = "＋ Dosya"
+                  add.setPadding(dp(14), dp(6), 0, dp(6))
+                  add.setOnClickListener { pickFiles() }
                   header.addView(title)
                   header.addView(countText)
+                  header.addView(add)
                   root.addView(header)
 
                   search = EditText(this)
@@ -426,11 +518,11 @@ jobs:
               private fun loadLibrary() {
                   emptyText.text = "Müzikler aranıyor..."
                   Thread {
-                      val l = Library.load(this)
+                      val r = Library.load(this)
                       runOnUiThread {
-                          all = l
+                          all = r.tracks
                           applyFilter()
-                          emptyText.text = if (l.isEmpty()) "Cihazda müzik bulunamadı." else ""
+                          emptyText.text = r.info
                       }
                   }.start()
               }
@@ -451,13 +543,32 @@ jobs:
                   }
               }
 
+              private fun pickFiles() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "audio/*"
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                  startActivityForResult(i, 2)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != 2 || resultCode != RESULT_OK || data == null) return
+                  val uris = ArrayList<android.net.Uri>()
+                  val clip = data.clipData
+                  if (clip != null) {
+                      for (k in 0 until clip.itemCount) uris.add(clip.getItemAt(k).uri)
+                  } else {
+                      data.data?.let { uris.add(it) }
+                  }
+                  Library.addPicked(this, uris)
+                  loadLibrary()
+              }
+
               override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-                  if (granted(audioPerm())) {
-                      loadLibrary()
-                  } else {
-                      emptyText.text = "Müzik izni verilmedi. Ayarlar → Uygulamalar → Yerel Müzik → İzinler'den izin ver."
-                  }
+                  loadLibrary()
               }
 
               override fun onStart() {
