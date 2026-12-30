@@ -1,0 +1,1094 @@
+name: Muzik APK derle
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/player.yml"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p player
+          cd player
+          mkdir -p app app/src/main app/src/main/java/com/gebze/muzik app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > app/build.gradle.kts <<'__EOF__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.gebze.muzik"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.gebze.muzik"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          __EOF__
+          cat > app/src/main/AndroidManifest.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission
+                  android:name="android.permission.READ_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="Yerel Müzik"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:windowSoftInputMode="stateHidden|adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".PlayerService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+              </application>
+          </manifest>
+          __EOF__
+          cat > app/src/main/java/com/gebze/muzik/Library.kt <<'__EOF__'
+          package com.gebze.muzik
+
+          import android.content.ContentUris
+          import android.content.Context
+          import android.content.Intent
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import java.text.Collator
+          import java.util.Locale
+
+          data class Track(val id: Long, val title: String, val artist: String, val durationMs: Long, val uri: Uri)
+
+          class LoadResult(val tracks: List<Track>, val info: String)
+
+          // Cihazdaki müzikleri listeler: telefonun müzik veritabanı + elle eklenen dosyalar
+          object Library {
+              private const val PREFS = "picked"
+              private const val KEY = "uris"
+
+              fun load(ctx: Context): LoadResult {
+                  val out = ArrayList<Track>()
+                  var total = 0
+                  var error = ""
+                  val projection = arrayOf(
+                      MediaStore.Audio.Media._ID,
+                      MediaStore.Audio.Media.TITLE,
+                      MediaStore.Audio.Media.ARTIST,
+                      MediaStore.Audio.Media.DURATION
+                  )
+                  try {
+                      ctx.contentResolver.query(
+                          MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, null, null, null
+                      )?.use { c ->
+                          val iId = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                          val iTitle = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                          val iArtist = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                          val iDur = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                          while (c.moveToNext()) {
+                              total++
+                              val dur = c.getLong(iDur)
+                              if (dur in 1L..29999L) continue
+                              val id = c.getLong(iId)
+                              val artist = c.getString(iArtist)
+                              out.add(
+                                  Track(
+                                      id,
+                                      c.getString(iTitle) ?: "Adsız",
+                                      if (artist.isNullOrEmpty() || artist == "<unknown>") "Bilinmeyen sanatçı" else artist,
+                                      dur,
+                                      ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                                  )
+                              )
+                          }
+                      }
+                  } catch (e: Exception) {
+                      error = e.javaClass.simpleName + ": " + (e.message ?: "")
+                  }
+                  val col = Collator.getInstance(Locale("tr", "TR"))
+                  out.sortWith(Comparator { a, b -> col.compare(a.title, b.title) })
+                  val all = ArrayList<Track>(out)
+                  all.addAll(loadPicked(ctx))
+                  val hint = "Üstteki \"＋ Dosya\" ile şarkıları kendin seçebilirsin."
+                  val info = when {
+                      all.isNotEmpty() -> ""
+                      error.isNotEmpty() -> "Müzik listesi okunamadı ($error). $hint"
+                      total == 0 -> "Telefonda taranmış ses dosyası yok. $hint"
+                      else -> "Telefonda $total ses dosyası var ama hepsi 30 sn'den kısa. $hint"
+                  }
+                  return LoadResult(all, info)
+              }
+
+              private fun pickedSet(ctx: Context): MutableSet<String> =
+                  HashSet(ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet(KEY, emptySet()) ?: emptySet())
+
+              // Elle seçilen dosyaları hatırlar
+              fun addPicked(ctx: Context, uris: List<Uri>) {
+                  val set = pickedSet(ctx)
+                  for (u in uris) {
+                      try {
+                          ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      } catch (e: Exception) {
+                      }
+                      set.add(u.toString())
+                  }
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putStringSet(KEY, set).apply()
+              }
+
+              private fun displayName(ctx: Context, u: Uri): String {
+                  try {
+                      ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                          if (c.moveToFirst()) {
+                              val n = c.getString(0)
+                              if (!n.isNullOrEmpty()) return n.substringBeforeLast('.')
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return "Adsız"
+              }
+
+              private fun loadPicked(ctx: Context): List<Track> {
+                  val out = ArrayList<Track>()
+                  for (s in pickedSet(ctx).sorted()) {
+                      val u = Uri.parse(s)
+                      var title: String? = null
+                      var artist: String? = null
+                      var dur = 0L
+                      val r = MediaMetadataRetriever()
+                      try {
+                          r.setDataSource(ctx, u)
+                          title = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                          artist = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                          dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                      } catch (e: Exception) {
+                          continue
+                      } finally {
+                          try {
+                              r.release()
+                          } catch (e: Exception) {
+                          }
+                      }
+                      out.add(
+                          Track(
+                              s.hashCode().toLong(),
+                              if (title.isNullOrBlank()) displayName(ctx, u) else title,
+                              if (artist.isNullOrBlank()) "Bilinmeyen sanatçı" else artist,
+                              dur,
+                              u
+                          )
+                      )
+                  }
+                  return out
+              }
+          }
+          __EOF__
+          cat > app/src/main/java/com/gebze/muzik/MainActivity.kt <<'__EOF__'
+          package com.gebze.muzik
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.ServiceConnection
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.widget.BaseAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private val bg = Color.parseColor("#121212")
+              private val panel = Color.parseColor("#1E1E1E")
+              private val textColor = Color.WHITE
+              private val sub = Color.parseColor("#B0B0B0")
+              private val acc = Color.parseColor("#A78BFA")
+
+              private var svc: PlayerService? = null
+              private var all: List<Track> = emptyList()
+              private var shown: List<Track> = emptyList()
+              private var dragging = false
+              private val handler = Handler(Looper.getMainLooper())
+
+              private lateinit var countText: TextView
+              private lateinit var search: EditText
+              private lateinit var listView: ListView
+              private lateinit var emptyText: TextView
+              private lateinit var npTitle: TextView
+              private lateinit var npArtist: TextView
+              private lateinit var seek: SeekBar
+              private lateinit var tCur: TextView
+              private lateinit var tTot: TextView
+              private lateinit var shuffleBtn: TextView
+              private lateinit var playBtn: TextView
+              private lateinit var repeatBtn: TextView
+              private val adapter = TrackAdapter()
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      updatePlayer()
+                      handler.postDelayed(this, 500)
+                  }
+              }
+
+              private val conn = object : ServiceConnection {
+                  override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                      val s = (binder as PlayerService.LocalBinder).service()
+                      svc = s
+                      s.onChange = {
+                          runOnUiThread {
+                              updatePlayer()
+                              adapter.notifyDataSetChanged()
+                          }
+                      }
+                      updatePlayer()
+                      adapter.notifyDataSetChanged()
+                  }
+
+                  override fun onServiceDisconnected(name: ComponentName) {
+                      svc = null
+                  }
+              }
+
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+
+              private fun fmt(ms: Int): String {
+                  val s = ms / 1000
+                  return String.format(Locale.US, "%d:%02d", s / 60, s % 60)
+              }
+
+              // ---- Arayüz ----
+
+              private fun label(size: Float, color: Int): TextView = TextView(this).apply {
+                  textSize = size
+                  setTextColor(color)
+              }
+
+              private fun ctrl(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
+                  this.text = text
+                  textSize = 26f
+                  gravity = Gravity.CENTER
+                  setTextColor(textColor)
+                  setPadding(0, dp(8), 0, dp(8))
+                  layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  setOnClickListener { onClick() }
+              }
+
+              private fun buildUi(): View {
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(bg)
+
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.HORIZONTAL
+                  header.gravity = Gravity.CENTER_VERTICAL
+                  header.setPadding(dp(16), dp(14), dp(16), dp(6))
+                  val title = label(22f, textColor)
+                  title.text = "🎵 Yerel Müzik"
+                  title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  countText = label(13f, sub)
+                  val add = label(14f, acc)
+                  add.text = "＋ Dosya"
+                  add.setPadding(dp(14), dp(6), 0, dp(6))
+                  add.setOnClickListener { pickFiles() }
+                  header.addView(title)
+                  header.addView(countText)
+                  header.addView(add)
+                  root.addView(header)
+
+                  search = EditText(this)
+                  search.hint = "Şarkı veya sanatçı ara"
+                  search.setHintTextColor(sub)
+                  search.setTextColor(textColor)
+                  search.setSingleLine(true)
+                  search.inputType = InputType.TYPE_CLASS_TEXT
+                  search.imeOptions = EditorInfo.IME_ACTION_SEARCH
+                  search.setPadding(dp(14), dp(10), dp(14), dp(10))
+                  search.setBackgroundColor(panel)
+                  val sp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  sp.setMargins(dp(12), dp(4), dp(12), dp(6))
+                  search.layoutParams = sp
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                      override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          applyFilter()
+                      }
+                  })
+                  root.addView(search)
+
+                  val frame = FrameLayout(this)
+                  frame.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                  listView = ListView(this)
+                  listView.divider = null
+                  listView.adapter = adapter
+                  listView.setOnItemClickListener { _, _, pos, _ -> playAt(pos) }
+                  emptyText = label(15f, sub)
+                  emptyText.gravity = Gravity.CENTER
+                  emptyText.setPadding(dp(24), dp(24), dp(24), dp(24))
+                  frame.addView(listView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                  frame.addView(emptyText, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                  listView.emptyView = emptyText
+                  root.addView(frame)
+
+                  val bottom = LinearLayout(this)
+                  bottom.orientation = LinearLayout.VERTICAL
+                  bottom.setBackgroundColor(panel)
+                  bottom.setPadding(dp(16), dp(10), dp(16), dp(8))
+                  npTitle = label(16f, textColor)
+                  npTitle.maxLines = 1
+                  npTitle.ellipsize = TextUtils.TruncateAt.END
+                  npArtist = label(13f, sub)
+                  npArtist.maxLines = 1
+                  npArtist.ellipsize = TextUtils.TruncateAt.END
+                  seek = SeekBar(this)
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                          if (fromUser) tCur.text = fmt(p)
+                      }
+
+                      override fun onStartTrackingTouch(sb: SeekBar) {
+                          dragging = true
+                      }
+
+                      override fun onStopTrackingTouch(sb: SeekBar) {
+                          svc?.seekTo(sb.progress)
+                          dragging = false
+                      }
+                  })
+                  val times = LinearLayout(this)
+                  times.orientation = LinearLayout.HORIZONTAL
+                  tCur = label(12f, sub)
+                  tTot = label(12f, sub)
+                  tTot.gravity = Gravity.END
+                  tCur.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  tTot.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  times.addView(tCur)
+                  times.addView(tTot)
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  shuffleBtn = ctrl("🔀") { svc?.let { it.shuffle = !it.shuffle } }
+                  val prevBtn = ctrl("⏮") { svc?.prev() }
+                  playBtn = ctrl("▶") { svc?.toggle() }
+                  val nextBtn = ctrl("⏭") { svc?.next() }
+                  repeatBtn = ctrl("🔁") { svc?.let { it.repeat = (it.repeat + 1) % 3 } }
+                  row.addView(shuffleBtn)
+                  row.addView(prevBtn)
+                  row.addView(playBtn)
+                  row.addView(nextBtn)
+                  row.addView(repeatBtn)
+
+                  bottom.addView(npTitle)
+                  bottom.addView(npArtist)
+                  bottom.addView(seek)
+                  bottom.addView(times)
+                  bottom.addView(row)
+                  root.addView(bottom)
+                  return root
+              }
+
+              private inner class TrackAdapter : BaseAdapter() {
+                  override fun getCount(): Int = shown.size
+                  override fun getItem(position: Int): Any = shown[position]
+                  override fun getItemId(position: Int): Long = shown[position].id
+
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                      val row = (convertView as? LinearLayout) ?: makeRow()
+                      val t = shown[position]
+                      val title = row.getChildAt(0) as TextView
+                      val subText = row.getChildAt(1) as TextView
+                      title.text = t.title
+                      subText.text = t.artist + " · " + fmt(t.durationMs.toInt())
+                      title.setTextColor(if (svc?.current()?.id == t.id) acc else textColor)
+                      return row
+                  }
+              }
+
+              private fun makeRow(): LinearLayout {
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.VERTICAL
+                  row.setPadding(dp(16), dp(10), dp(16), dp(10))
+                  val a = label(16f, textColor)
+                  a.maxLines = 1
+                  a.ellipsize = TextUtils.TruncateAt.END
+                  val b = label(13f, sub)
+                  b.maxLines = 1
+                  b.ellipsize = TextUtils.TruncateAt.END
+                  row.addView(a)
+                  row.addView(b)
+                  return row
+              }
+
+              // ---- Mantık ----
+
+              private fun playAt(pos: Int) {
+                  if (pos !in shown.indices) return
+                  startForegroundService(Intent(this, PlayerService::class.java))
+                  svc?.playQueue(shown, pos)
+              }
+
+              private fun applyFilter() {
+                  val q = search.text.toString().trim().lowercase(Locale("tr", "TR"))
+                  shown = if (q.isEmpty()) all else all.filter {
+                      it.title.lowercase(Locale("tr", "TR")).contains(q) ||
+                          it.artist.lowercase(Locale("tr", "TR")).contains(q)
+                  }
+                  countText.text = shown.size.toString() + " şarkı"
+                  adapter.notifyDataSetChanged()
+              }
+
+              private fun updatePlayer() {
+                  val s = svc
+                  val cur = s?.current()
+                  npTitle.text = cur?.title ?: "Bir şarkı seç"
+                  npArtist.text = cur?.artist ?: ""
+                  playBtn.text = if (s != null && s.playWhenReady) "⏸" else "▶"
+                  val dur = s?.durationMs() ?: 0
+                  val pos = s?.position ?: 0
+                  seek.max = if (dur > 0) dur else 1
+                  if (!dragging) {
+                      seek.progress = pos
+                      tCur.text = fmt(pos)
+                  }
+                  tTot.text = fmt(dur)
+                  shuffleBtn.setTextColor(if (s?.shuffle == true) acc else textColor)
+                  repeatBtn.text = if (s?.repeat == 2) "🔂" else "🔁"
+                  repeatBtn.setTextColor(if ((s?.repeat ?: 0) > 0) acc else textColor)
+              }
+
+              private fun audioPerm(): String =
+                  if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_AUDIO"
+                  else Manifest.permission.READ_EXTERNAL_STORAGE
+
+              private fun granted(p: String): Boolean = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+              private fun loadLibrary() {
+                  emptyText.text = "Müzikler aranıyor..."
+                  Thread {
+                      val r = Library.load(this)
+                      runOnUiThread {
+                          all = r.tracks
+                          applyFilter()
+                          emptyText.text = r.info
+                      }
+                  }.start()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = bg
+                  window.navigationBarColor = bg
+                  setContentView(buildUi())
+                  updatePlayer()
+                  if (granted(audioPerm())) {
+                      loadLibrary()
+                  } else {
+                      emptyText.text = "Müzikleri listelemek için izin gerekli."
+                      val perms = mutableListOf(audioPerm())
+                      if (Build.VERSION.SDK_INT >= 33) perms.add("android.permission.POST_NOTIFICATIONS")
+                      requestPermissions(perms.toTypedArray(), 1)
+                  }
+              }
+
+              private fun pickFiles() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "audio/*"
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                  startActivityForResult(i, 2)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != 2 || resultCode != RESULT_OK || data == null) return
+                  val uris = ArrayList<android.net.Uri>()
+                  val clip = data.clipData
+                  if (clip != null) {
+                      for (k in 0 until clip.itemCount) uris.add(clip.getItemAt(k).uri)
+                  } else {
+                      data.data?.let { uris.add(it) }
+                  }
+                  Library.addPicked(this, uris)
+                  loadLibrary()
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  loadLibrary()
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  bindService(Intent(this, PlayerService::class.java), conn, Context.BIND_AUTO_CREATE)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
+
+              override fun onPause() {
+                  handler.removeCallbacks(ticker)
+                  super.onPause()
+              }
+
+              override fun onStop() {
+                  svc?.onChange = null
+                  try {
+                      unbindService(conn)
+                  } catch (e: Exception) {
+                  }
+                  svc = null
+                  super.onStop()
+              }
+          }
+          __EOF__
+          cat > app/src/main/java/com/gebze/muzik/PlayerService.kt <<'__EOF__'
+          package com.gebze.muzik
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.drawable.Icon
+          import android.media.AudioAttributes
+          import android.media.AudioFocusRequest
+          import android.media.AudioManager
+          import android.media.MediaMetadata
+          import android.media.MediaPlayer
+          import android.media.session.MediaSession
+          import android.media.session.PlaybackState
+          import android.os.Binder
+          import android.os.IBinder
+          import android.os.PowerManager
+          import kotlin.random.Random
+
+          class PlayerService : Service() {
+
+              inner class LocalBinder : Binder() {
+                  fun service(): PlayerService = this@PlayerService
+              }
+
+              private val binder = LocalBinder()
+              private var player: MediaPlayer? = null
+              private var ready = false
+              private var foreground = false
+              private var resumeOnFocus = false
+              private var errors = 0
+              private lateinit var session: MediaSession
+              private lateinit var audio: AudioManager
+              private var focusReq: AudioFocusRequest? = null
+
+              var queue: List<Track> = emptyList()
+                  private set
+              var index = -1
+                  private set
+
+              // Çalma isteği açık mı (arayüzdeki oynat/duraklat düğmesi buna bakar)
+              var playWhenReady = false
+                  private set
+
+              var shuffle = false
+                  set(v) {
+                      field = v
+                      changed()
+                  }
+
+              // 0: kapalı, 1: tüm liste, 2: tek şarkı
+              var repeat = 0
+                  set(v) {
+                      field = v
+                      changed()
+                  }
+
+              var onChange: (() -> Unit)? = null
+
+              fun current(): Track? = queue.getOrNull(index)
+
+              val position: Int
+                  get() = try {
+                      if (ready) player?.currentPosition ?: 0 else 0
+                  } catch (e: Exception) {
+                      0
+                  }
+
+              fun durationMs(): Int = try {
+                  if (ready) player?.duration ?: 0 else (current()?.durationMs?.toInt() ?: 0)
+              } catch (e: Exception) {
+                  current()?.durationMs?.toInt() ?: 0
+              }
+
+              private val noisy = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      pause()
+                  }
+              }
+
+              private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+                  when (change) {
+                      AudioManager.AUDIOFOCUS_LOSS -> {
+                          resumeOnFocus = false
+                          pause()
+                      }
+                      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                          if (playWhenReady) {
+                              resumeOnFocus = true
+                              pause()
+                          }
+                      }
+                      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> player?.setVolume(0.2f, 0.2f)
+                      AudioManager.AUDIOFOCUS_GAIN -> {
+                          player?.setVolume(1f, 1f)
+                          if (resumeOnFocus) {
+                              resumeOnFocus = false
+                              resume()
+                          }
+                      }
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Müzik çalar", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  session = MediaSession(this, "YerelMuzik")
+                  session.setCallback(object : MediaSession.Callback() {
+                      override fun onPlay() {
+                          resume()
+                      }
+
+                      override fun onPause() {
+                          pause()
+                      }
+
+                      override fun onSkipToNext() {
+                          next()
+                      }
+
+                      override fun onSkipToPrevious() {
+                          prev()
+                      }
+
+                      override fun onSeekTo(pos: Long) {
+                          seekTo(pos.toInt())
+                      }
+
+                      override fun onStop() {
+                          stopAll()
+                      }
+                  })
+                  session.isActive = true
+                  registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  ensureForeground()
+                  when (intent?.action) {
+                      ACTION_TOGGLE -> toggle()
+                      ACTION_NEXT -> next()
+                      ACTION_PREV -> prev()
+                      ACTION_CLOSE -> stopAll()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onBind(intent: Intent?): IBinder = binder
+
+              override fun onDestroy() {
+                  releasePlayer()
+                  try {
+                      unregisterReceiver(noisy)
+                  } catch (e: Exception) {
+                  }
+                  session.release()
+                  super.onDestroy()
+              }
+
+              // ---- Çalma kontrolü ----
+
+              fun playQueue(tracks: List<Track>, start: Int) {
+                  if (tracks.isEmpty()) return
+                  queue = tracks
+                  errors = 0
+                  startTrack(start.coerceIn(0, tracks.size - 1))
+              }
+
+              private fun startTrack(i: Int) {
+                  index = i
+                  val t = queue[i]
+                  releasePlayer()
+                  ensureForeground()
+                  requestFocus()
+                  ready = false
+                  playWhenReady = true
+                  val mp = MediaPlayer()
+                  player = mp
+                  try {
+                      mp.setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .build()
+                      )
+                      mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                      mp.setDataSource(applicationContext, t.uri)
+                      mp.setOnPreparedListener {
+                          ready = true
+                          errors = 0
+                          if (playWhenReady) it.start()
+                          changed()
+                      }
+                      mp.setOnCompletionListener { onComplete() }
+                      mp.setOnErrorListener { _, _, _ ->
+                          onError()
+                          true
+                      }
+                      mp.prepareAsync()
+                  } catch (e: Exception) {
+                      onError()
+                  }
+                  changed()
+              }
+
+              private fun onError() {
+                  errors++
+                  if (errors < 5 && queue.size > 1) {
+                      next()
+                  } else {
+                      playWhenReady = false
+                      changed()
+                  }
+              }
+
+              private fun onComplete() {
+                  when {
+                      repeat == 2 -> startTrack(index)
+                      shuffle && queue.size > 1 -> startTrack(randomOther())
+                      index + 1 < queue.size -> startTrack(index + 1)
+                      repeat == 1 -> startTrack(0)
+                      else -> {
+                          playWhenReady = false
+                          try {
+                              player?.seekTo(0)
+                          } catch (e: Exception) {
+                          }
+                          changed()
+                      }
+                  }
+              }
+
+              private fun randomOther(): Int {
+                  if (queue.size < 2) return index
+                  var r = Random.nextInt(queue.size)
+                  while (r == index) r = Random.nextInt(queue.size)
+                  return r
+              }
+
+              fun toggle() {
+                  if (playWhenReady) pause() else resume()
+              }
+
+              fun pause() {
+                  playWhenReady = false
+                  try {
+                      if (ready && player?.isPlaying == true) player?.pause()
+                  } catch (e: Exception) {
+                  }
+                  changed()
+              }
+
+              fun resume() {
+                  if (current() == null) return
+                  if (player == null) {
+                      startTrack(index)
+                      return
+                  }
+                  playWhenReady = true
+                  requestFocus()
+                  if (ready) {
+                      try {
+                          player?.start()
+                      } catch (e: Exception) {
+                      }
+                  }
+                  changed()
+              }
+
+              fun next() {
+                  if (queue.isEmpty()) return
+                  startTrack(if (shuffle && queue.size > 1) randomOther() else (index + 1) % queue.size)
+              }
+
+              fun prev() {
+                  if (queue.isEmpty()) return
+                  if (position > 3000) {
+                      seekTo(0)
+                  } else {
+                      startTrack((index - 1 + queue.size) % queue.size)
+                  }
+              }
+
+              fun seekTo(ms: Int) {
+                  try {
+                      if (ready) player?.seekTo(ms)
+                  } catch (e: Exception) {
+                  }
+                  changed()
+              }
+
+              fun stopAll() {
+                  playWhenReady = false
+                  releasePlayer()
+                  try {
+                      focusReq?.let { audio.abandonAudioFocusRequest(it) }
+                  } catch (e: Exception) {
+                  }
+                  changed()
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  foreground = false
+                  stopSelf()
+              }
+
+              private fun releasePlayer() {
+                  try {
+                      player?.release()
+                  } catch (e: Exception) {
+                  }
+                  player = null
+                  ready = false
+              }
+
+              // ---- Ses odağı ----
+
+              private fun requestFocus() {
+                  val req = focusReq ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                      .setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                              .build()
+                      )
+                      .setOnAudioFocusChangeListener(focusListener)
+                      .build().also { focusReq = it }
+                  audio.requestAudioFocus(req)
+              }
+
+              // ---- Bildirim ve medya oturumu ----
+
+              private fun ensureForeground() {
+                  if (!foreground) {
+                      startForeground(NOTIF_ID, buildNotification())
+                      foreground = true
+                  }
+              }
+
+              private fun changed() {
+                  updateSession()
+                  if (foreground) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.notify(NOTIF_ID, buildNotification())
+                  }
+                  onChange?.invoke()
+              }
+
+              private fun updateSession() {
+                  val st = when {
+                      current() == null -> PlaybackState.STATE_NONE
+                      playWhenReady -> if (ready) PlaybackState.STATE_PLAYING else PlaybackState.STATE_BUFFERING
+                      else -> PlaybackState.STATE_PAUSED
+                  }
+                  val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                      PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+                      PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO or
+                      PlaybackState.ACTION_STOP
+                  session.setPlaybackState(
+                      PlaybackState.Builder().setActions(actions).setState(st, position.toLong(), 1f).build()
+                  )
+                  current()?.let {
+                      session.setMetadata(
+                          MediaMetadata.Builder()
+                              .putString(MediaMetadata.METADATA_KEY_TITLE, it.title)
+                              .putString(MediaMetadata.METADATA_KEY_ARTIST, it.artist)
+                              .putLong(MediaMetadata.METADATA_KEY_DURATION, it.durationMs)
+                              .build()
+                      )
+                  }
+              }
+
+              private fun actionIntent(code: Int, action: String): PendingIntent =
+                  PendingIntent.getService(
+                      this, code,
+                      Intent(this, PlayerService::class.java).setAction(action),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+
+              private fun action(icon: Int, title: String, code: Int, act: String): Notification.Action =
+                  Notification.Action.Builder(Icon.createWithResource(this, icon), title, actionIntent(code, act)).build()
+
+              private fun buildNotification(): Notification {
+                  val t = current()
+                  val open = PendingIntent.getActivity(
+                      this, 0,
+                      Intent(this, MainActivity::class.java)
+                          .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val playIcon = if (playWhenReady) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                  return Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle(t?.title ?: "Yerel Müzik")
+                      .setContentText(t?.artist ?: "Bir şarkı seç")
+                      .setContentIntent(open)
+                      .setOnlyAlertOnce(true)
+                      .setVisibility(Notification.VISIBILITY_PUBLIC)
+                      .addAction(action(android.R.drawable.ic_media_previous, "Önceki", 1, ACTION_PREV))
+                      .addAction(action(playIcon, "Oynat/Duraklat", 2, ACTION_TOGGLE))
+                      .addAction(action(android.R.drawable.ic_media_next, "Sonraki", 3, ACTION_NEXT))
+                      .addAction(action(android.R.drawable.ic_menu_close_clear_cancel, "Kapat", 4, ACTION_CLOSE))
+                      .setStyle(
+                          Notification.MediaStyle()
+                              .setMediaSession(session.sessionToken)
+                              .setShowActionsInCompactView(0, 1, 2)
+                      )
+                      .build()
+              }
+
+              companion object {
+                  const val CHANNEL = "muzik"
+                  const val NOTIF_ID = 7
+                  const val ACTION_TOGGLE = "com.gebze.muzik.TOGGLE"
+                  const val ACTION_NEXT = "com.gebze.muzik.NEXT"
+                  const val ACTION_PREV = "com.gebze.muzik.PREV"
+                  const val ACTION_CLOSE = "com.gebze.muzik.CLOSE"
+              }
+          }
+          __EOF__
+          cat > app/src/main/res/drawable/ic_launcher_background.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#6D28D9" />
+          </shape>
+          __EOF__
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <group
+                  android:translateX="-1.5"
+                  android:translateY="-4">
+                  <!-- Nota başları -->
+                  <path
+                      android:fillColor="#FFFFFF"
+                      android:pathData="M34.5,74 a7.5,7.5 0 1,0 15,0 a7.5,7.5 0 1,0 -15,0 Z" />
+                  <path
+                      android:fillColor="#FFFFFF"
+                      android:pathData="M58.5,68 a7.5,7.5 0 1,0 15,0 a7.5,7.5 0 1,0 -15,0 Z" />
+                  <!-- Saplar -->
+                  <path
+                      android:fillColor="#FFFFFF"
+                      android:pathData="M48,40 H51 V74 H48 Z" />
+                  <path
+                      android:fillColor="#FFFFFF"
+                      android:pathData="M72,34 H75 V68 H72 Z" />
+                  <!-- Bağ -->
+                  <path
+                      android:fillColor="#FFFFFF"
+                      android:pathData="M48,40 L75,34 V42 L48,48 Z" />
+              </group>
+          </vector>
+          __EOF__
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+              <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          __EOF__
+          cat > build.gradle.kts <<'__EOF__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __EOF__
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2g
+          __EOF__
+          cat > settings.gradle.kts <<'__EOF__'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "YerelMuzik"
+          include(":app")
+          __EOF__
+      - name: Derle
+        working-directory: player
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yerel-muzik-apk
+          path: player/app/build/outputs/apk/debug/app-debug.apk
